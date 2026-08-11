@@ -1,6 +1,7 @@
 "use client";
 
 import { ClipboardPlus, Eye } from "lucide-react";
+import Link from "next/link";
 import { useState } from "react";
 
 import { CategoryBadge } from "@/src/components/CategoryBadge";
@@ -11,6 +12,8 @@ import {
   LOCATION_CATEGORY_LABELS,
   type LocationCategory,
 } from "@/src/lib/constants";
+import { getSupabaseClient } from "@/src/lib/supabase";
+import type { LocationInsert } from "@/src/types/database";
 
 const inputClass =
   "mt-2 min-h-11 w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-stone-950 shadow-sm placeholder:text-stone-400 focus:border-amber-700";
@@ -31,6 +34,8 @@ type ReportFormState = {
   source: string;
   notes: string;
 };
+
+type SubmissionStatus = "idle" | "loading" | "success" | "error";
 
 const initialFormState: ReportFormState = {
   title: "",
@@ -58,10 +63,50 @@ function fallback(value: string, label = "No indicado") {
   return value.trim() || label;
 }
 
+function validateReport(formState: ReportFormState) {
+  const hasMinimumFields =
+    formState.title.trim() &&
+    formState.category &&
+    formState.city.trim() &&
+    formState.department.trim() &&
+    (formState.description.trim() || formState.address.trim());
+
+  if (!hasMinimumFields) {
+    return "Completa los campos minimos: nombre, categoria, ciudad, departamento y descripcion o direccion.";
+  }
+
+  const allText = Object.values(formState).join(" ");
+
+  if (/(desaparecid|foto|fotografia|imagen)/i.test(allText)) {
+    return "No incluyas reportes de desaparecidos, fotos, imagenes ni datos personales sensibles de victimas.";
+  }
+
+  return null;
+}
+
+function buildDescription(formState: ReportFormState, receives: string[]) {
+  const sections = [
+    formState.description.trim(),
+    receives.length > 0 ? `Recibe: ${receives.join(", ")}` : "",
+    formState.source.trim() ? `Fuente: ${formState.source.trim()}` : "",
+    formState.notes.trim() ? `Notas: ${formState.notes.trim()}` : "",
+  ].filter(Boolean);
+
+  return sections.length > 0 ? sections.join("\n\n") : null;
+}
+
 export default function ReportPage() {
   const [formState, setFormState] = useState<ReportFormState>(initialFormState);
   const [showPreview, setShowPreview] = useState(false);
   const [validationMessage, setValidationMessage] = useState<string | null>(
+    null,
+  );
+  const [submissionStatus, setSubmissionStatus] =
+    useState<SubmissionStatus>("idle");
+  const [submissionMessage, setSubmissionMessage] = useState<string | null>(
+    null,
+  );
+  const [submittedLocationId, setSubmittedLocationId] = useState<string | null>(
     null,
   );
 
@@ -70,21 +115,17 @@ export default function ReportPage() {
     value: ReportFormState[Field],
   ) => {
     setFormState((current) => ({ ...current, [field]: value }));
+    setSubmissionStatus("idle");
+    setSubmissionMessage(null);
+    setSubmittedLocationId(null);
   };
 
   const handlePreview = () => {
-    const hasMinimumFields =
-      formState.title.trim() &&
-      formState.category &&
-      formState.city.trim() &&
-      formState.department.trim() &&
-      (formState.description.trim() || formState.address.trim());
+    const message = validateReport(formState);
 
-    if (!hasMinimumFields) {
+    if (message) {
       setShowPreview(false);
-      setValidationMessage(
-        "Completa los campos minimos: nombre, categoria, ciudad, departamento y descripcion o direccion.",
-      );
+      setValidationMessage(message);
       return;
     }
 
@@ -94,6 +135,84 @@ export default function ReportPage() {
 
   const receives = splitList(formState.receives);
   const needs = splitList(formState.needs);
+
+  const handleSubmitReport = async () => {
+    const message = validateReport(formState);
+
+    if (message) {
+      setValidationMessage(message);
+      setSubmissionStatus("error");
+      setSubmissionMessage(message);
+      return;
+    }
+
+    if (!formState.category) {
+      return;
+    }
+
+    setSubmissionStatus("loading");
+    setSubmissionMessage("Enviando reporte comunitario...");
+
+    let supabase;
+
+    try {
+      supabase = getSupabaseClient();
+    } catch (error) {
+      setSubmissionStatus("error");
+      setSubmissionMessage(
+        error instanceof Error
+          ? error.message
+          : "No se pudo inicializar el cliente de Supabase.",
+      );
+      return;
+    }
+
+    const locationPayload: LocationInsert = {
+      title: formState.title.trim(),
+      category: formState.category,
+      verification_status: "no_verificado",
+      source_kind: "comunitario",
+      description: buildDescription(formState, receives),
+      address_text:
+        formState.address.trim() ||
+        "Sin direccion exacta; revisar descripcion comunitaria.",
+      department: formState.department.trim(),
+      municipality: formState.city.trim(),
+      schedule: formState.schedule.trim() || null,
+      needs,
+      public_contact: formState.contact.trim() || null,
+      confirmation_count: 0,
+      last_confirmed_at: null,
+      closed_at: null,
+    };
+
+    const { data, error } = await supabase
+      .from("locations")
+      .insert(locationPayload)
+      .select("id")
+      .single();
+
+    if (error) {
+      setSubmissionStatus("error");
+      setSubmissionMessage(`No se pudo enviar el reporte. ${error.message}`);
+      return;
+    }
+
+    setSubmissionStatus("success");
+    setSubmissionMessage(
+      "Reporte comunitario enviado. Queda como no_verificado hasta recibir confirmaciones.",
+    );
+    setSubmittedLocationId(data.id);
+  };
+
+  const handleClearForm = () => {
+    setFormState(initialFormState);
+    setShowPreview(false);
+    setValidationMessage(null);
+    setSubmissionStatus("idle");
+    setSubmissionMessage(null);
+    setSubmittedLocationId(null);
+  };
 
   return (
     <main className="mx-auto w-full max-w-4xl px-4 py-6 sm:px-6 lg:px-8">
@@ -108,9 +227,9 @@ export default function ReportPage() {
           </h1>
         </div>
         <p className="mt-3 max-w-2xl text-sm leading-6 text-stone-600">
-          Este formulario es visual y todavia no guarda informacion. Los datos
-          enviados en la fase final deberan evitar fotos, desaparecidos y datos
-          personales sensibles.
+          Completa el formulario, revisa la vista previa y envia el reporte a
+          Supabase como informacion comunitaria no verificada. Evita fotos,
+          desaparecidos y datos personales sensibles.
         </p>
       </section>
 
@@ -278,7 +397,7 @@ export default function ReportPage() {
 
         <div className="mt-5 flex flex-col gap-3 border-t border-stone-200 pt-4 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-sm text-stone-600">
-            Guardado desactivado en esta fase.
+            Primero revisa la vista previa. El envio queda como no_verificado.
           </p>
           <button
             className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md bg-stone-950 px-4 py-2 text-sm font-semibold text-white transition hover:bg-stone-800"
@@ -296,6 +415,21 @@ export default function ReportPage() {
             role="alert"
           >
             {validationMessage}
+          </p>
+        ) : null}
+
+        {submissionMessage ? (
+          <p
+            className={`mt-4 rounded-md border px-3 py-2 text-sm font-medium ${
+              submissionStatus === "success"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                : submissionStatus === "error"
+                  ? "border-red-200 bg-red-50 text-red-800"
+                  : "border-stone-200 bg-stone-50 text-stone-700"
+            }`}
+            role={submissionStatus === "error" ? "alert" : "status"}
+          >
+            {submissionMessage}
           </p>
         ) : null}
       </form>
@@ -373,6 +507,48 @@ export default function ReportPage() {
                 </p>
               ) : null}
             </div>
+          ) : null}
+
+          <div className="mt-5 flex flex-col gap-3 border-t border-stone-200 pt-4 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-sm text-stone-600">
+              Al enviar, el punto nace como comunitario activo y no_verificado.
+            </p>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              {submissionStatus === "success" ? (
+                <Link
+                  className="inline-flex min-h-11 items-center justify-center rounded-md border border-stone-300 px-4 py-2 text-sm font-semibold text-stone-900 transition hover:bg-stone-100"
+                  href="/mapa"
+                >
+                  Ir a mapa
+                </Link>
+              ) : null}
+              {submissionStatus === "success" ? (
+                <button
+                  className="inline-flex min-h-11 items-center justify-center rounded-md border border-stone-300 px-4 py-2 text-sm font-semibold text-stone-900 transition hover:bg-stone-100"
+                  onClick={handleClearForm}
+                  type="button"
+                >
+                  Nuevo reporte
+                </button>
+              ) : (
+                <button
+                  className="inline-flex min-h-11 items-center justify-center rounded-md bg-emerald-700 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:bg-stone-400"
+                  disabled={submissionStatus === "loading"}
+                  onClick={handleSubmitReport}
+                  type="button"
+                >
+                  {submissionStatus === "loading"
+                    ? "Enviando..."
+                    : "Enviar reporte comunitario"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {submittedLocationId ? (
+            <p className="mt-3 text-xs text-stone-500">
+              ID del reporte: {submittedLocationId}
+            </p>
           ) : null}
         </section>
       ) : null}
